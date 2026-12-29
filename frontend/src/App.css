@@ -68,3 +68,11 @@
   margin: 0.5em 0;
   color: #ddd;
 }
+
+.chat-box {
+  width: min(92vw, 600px);
+  overflow-wrap: anywhere;
+}
+.code-block pre { text-align: left; }
+.msg a { color: #8de7fb; }
+.App input { max-width: calc(100vw - 120px); }

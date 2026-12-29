@@ -1,180 +1,82 @@
 const express = require("express");
-const axios = require("axios");
-const bodyParser = require("body-parser");
 const cors = require("cors");
-const fs = require("fs");
-const path = require("path");
-require("dotenv").config();
+const { rateLimit } = require("express-rate-limit");
+const fs = require("node:fs");
+const path = require("node:path");
+const buildSearch = require("./retrieve");
 
-const app = express();
-
-// Enable CORS for React frontend
-app.use(
-  cors({
-    origin: [
-      "http://localhost:3000",            // local dev
-      "https://ronpicard.github.io"       // GitHub Pages
-    ],
-    methods: ["GET", "POST"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
-
-
-app.use(bodyParser.json());
-
-const PORT = 8000;
-const MISTRAL_API_KEY = process.env.MISTRAL_API_KEY;
-const MISTRAL_URL = "https://api.mistral.ai/v1/chat/completions";
-const MISTRAL_EMBED_URL = "https://api.mistral.ai/v1/embeddings";
-
-// Path to Stockfish docs JSON
-const docsPath = path.join(__dirname, "stockfish_docs.json");
-
-let stockfishDocs = [];
-if (fs.existsSync(docsPath)) {
-  try {
-    stockfishDocs = JSON.parse(fs.readFileSync(docsPath, "utf8"));
-    console.log(`✅ Loaded ${stockfishDocs.length} Stockfish doc chunks`);
-  } catch (err) {
-    console.error("❌ Failed to parse stockfish_docs.json:", err.message);
-  }
-} else {
-  console.warn("⚠️ No stockfish_docs.json found. Retrieval will not work.");
+const origins = ["https://ronpicard.github.io"];
+if (!process.env.RENDER && process.env.NODE_ENV !== "production") {
+  origins.push("http://localhost:3000", "http://127.0.0.1:3000");
 }
 
-/**
- * Get embedding from Mistral API
- */
-async function getEmbedding(text) {
-  try {
-    const res = await axios.post(
-      MISTRAL_EMBED_URL,
-      { model: "mistral-embed", input: text },
-      {
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${MISTRAL_API_KEY}`,
-        },
-      }
-    );
-    return res.data.data?.[0]?.embedding || null;
-  } catch (err) {
-    console.error("❌ Embedding error:", err.response?.data || err.message);
-    return null;
-  }
-}
-
-/**
- * Compute cosine similarity
- */
-function cosineSim(a, b) {
-  let dot = 0.0,
-    normA = 0.0,
-    normB = 0.0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
-/**
- * Retrieve top-K relevant docs from Stockfish (with keyword boosting)
- */
-async function retrieveContext(query, k = 3) {
-  if (stockfishDocs.length === 0) return [];
-  const queryEmbedding = await getEmbedding(query);
-  if (!queryEmbedding) return [];
-
-  const lowerQuery = query.toLowerCase();
-
-  const scored = stockfishDocs.map((doc) => {
-    let score = cosineSim(queryEmbedding, doc.embedding);
-
-    // 🔎 Keyword boosting: bump if query matches filename or appears inside text
-    if (
-      doc.path.toLowerCase().includes("uci.cpp") &&
-      lowerQuery.includes("uci")
-    ) {
-      score += 0.25;
-    }
-    if (doc.text.toLowerCase().includes("uci::loop")) {
-      score += 0.25;
-    }
-
-    return { ...doc, score };
+function createApp({ apiKey = process.env.MISTRAL_API_KEY, send = fetch } = {}) {
+  const retrieve = buildSearch(JSON.parse(fs.readFileSync(path.join(__dirname, "stockfish_docs.json"), "utf8")));
+  const app = express();
+  app.disable("x-powered-by");
+  if (process.env.RENDER) app.set("trust proxy", 1);
+  app.use(cors({ origin: origins, methods: ["GET", "POST"], allowedHeaders: ["Content-Type"] }));
+  app.get("/", (_, res) => res.send("✅ Stockfish LLM backend is running!"));
+  app.get("/health", (_, res) => {
+    res.set("Cache-Control", "no-store").json({
+      status: "ok",
+      revision: process.env.RENDER_GIT_COMMIT || "local",
+    });
   });
 
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, k);
+  app.post("/chat", (req, res, next) => {
+    const origin = req.get("Origin");
+    if (origin && !origins.includes(origin)) return res.sendStatus(403);
+    if (!req.is("application/json")) return res.sendStatus(415);
+    next();
+  }, rateLimit({ windowMs: 60000, limit: 12, standardHeaders: "draft-7", legacyHeaders: false }),
+  express.json({ limit: "64kb", inflate: false }), async (req, res) => {
+    const messages = req.body?.messages;
+    if (!Array.isArray(messages) || !messages.length || messages.length > 12 ||
+        messages.at(-1)?.role !== "user" ||
+        messages.some(m => !["user", "assistant"].includes(m?.role) ||
+          typeof m.content !== "string" || !m.content.trim() ||
+          m.content.length > (m.role === "user" ? 2000 : 6000))) {
+      return res.status(400).json({ error: "Invalid chat history" });
+    }
+    if (!apiKey) return res.status(503).json({ error: "Chat is unavailable" });
+    const retrieved = retrieve(messages.at(-1).content);
+    const context = "Answer questions about Stockfish. Cite relevant source paths and line numbers. " +
+      "If these excerpts are insufficient, say so.\n\n" + retrieved.join("\n\n");
+    try {
+      const response = await send("https://api.mistral.ai/v1/chat/completions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(30000),
+        body: JSON.stringify({
+          model: process.env.MISTRAL_MODEL || "mistral-small-latest",
+          messages: [{ role: "system", content: context }, ...messages.map(({ role, content }) => ({ role, content }))],
+          max_tokens: 256,
+        }),
+      });
+      if (!response.ok) throw new Error("Upstream request failed");
+      const content = (await response.json()).choices?.[0]?.message?.content;
+      if (typeof content !== "string" || !content.trim()) throw new Error("Empty reply");
+      res.set("Cache-Control", "no-store").json({
+        retrieved, completion: { choices: [{ message: { role: "assistant", content } }] },
+      });
+    } catch (err) {
+      console.error("Chat provider failed:", err.name);
+      res.status(502).json({ error: "Chat provider unavailable" });
+    }
+  });
+  app.use((err, req, res, next) => {
+    const status = [400, 413, 415].includes(err.status) ? err.status : 500;
+    res.status(status).json({ error: status === 500 ? "Internal error" : "Invalid request" });
+  });
+  return app;
 }
 
-/**
- * Chat endpoint (with retrieval + inline snippets)
- */
-app.post("/chat", async (req, res) => {
-  try {
-    const userMsg =
-      req.body.messages?.[req.body.messages.length - 1]?.content || "";
-    const retrieved = await retrieveContext(userMsg, 3);
-
-    let contextBlock;
-    if (retrieved.length) {
-      contextBlock =
-        "Here are exact snippets from Stockfish source that may answer the user. " +
-        "If the code looks relevant, show it directly in your answer before explaining:\n\n" +
-        retrieved
-          .map(
-            (doc, i) =>
-              `📄 Snippet ${i + 1} (from \`${doc.path}:${doc.start_line}-${doc.end_line}\`):\n\n\`\`\`cpp\n${doc.text}\n\`\`\``
-          )
-          .join("\n\n");
-    } else {
-      contextBlock =
-        "No relevant Stockfish context found. Answer from general knowledge.";
-    }
-
-    const payload = {
-      model: req.body.model || "codestral-latest",
-      messages: [
-        { role: "system", content: contextBlock },
-        ...(req.body.messages || []),
-      ],
-      max_tokens: req.body.max_tokens || 256,
-    };
-
-    const response = await axios.post(MISTRAL_URL, payload, {
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${MISTRAL_API_KEY}`,
-      },
-    });
-
-    // Return retrieved snippets with code content
-    res.json({
-      retrieved: retrieved.map(
-        (doc, i) =>
-          `📄 Snippet ${i + 1} (from ${doc.path}:${doc.start_line}-${doc.end_line}):\n\n\`\`\`cpp\n${doc.text}\n\`\`\``
-      ),
-      completion: response.data,
-    });
-  } catch (err) {
-    console.error(err.response?.data || err.message);
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.get("/", (req, res) => {
-  res.send("✅ Stockfish LLM backend is running!");
-});
-
-
-app.listen(PORT, () => {
-  const host =
-    process.env.NODE_ENV === "production"
-      ? "Render"
-      : `http://localhost:${PORT}`;
-  console.log(`🚀 Backend running on ${host}`);
-});
+if (require.main === module) {
+  const env = path.join(__dirname, ".env");
+  if (fs.existsSync(env)) process.loadEnvFile(env);
+  const port = Number(process.env.PORT || 8000);
+  createApp().listen(port, "0.0.0.0", () => console.log("Stockfish backend listening on", port));
+}
+module.exports = createApp;
