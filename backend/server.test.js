@@ -48,8 +48,10 @@ test("rejects invalid requests and throttles repeated calls before contacting Mi
 });
 
 test("does not relay provider errors", async t => {
-  const { chat } = await start(t, async () => new Response("private details", { status: 401 }));
+  const log = t.mock.method(console, "error", () => {});
+  const { chat } = await start(t, async () => Response.json({ message: "private details" }, { status: 401 }));
   const res = await chat(question);
   assert.equal(res.status, 502);
   assert.doesNotMatch(await res.text(), /private details/);
+  assert.deepEqual(log.mock.calls[0].arguments, ["Chat provider failed:", 401, "authentication"]);
 });

@@ -10,7 +10,18 @@ if (!process.env.RENDER && process.env.NODE_ENV !== "production") {
   origins.push("http://localhost:3000", "http://127.0.0.1:3000");
 }
 
-function createApp({ apiKey = process.env.MISTRAL_API_KEY, send = fetch } = {}) {
+// Do not log response bodies, which may include user text or credentials.
+function providerFailure(status, details) {
+  const message = typeof details?.message === "string" ? details.message : "";
+  if (status === 401) return "authentication";
+  if (/quota|billing|credit|spending/i.test(message) || status === 402) return "quota";
+  if (/model/i.test(message) || status === 404) return "model";
+  if (status === 403) return "access";
+  if (status === 429) return "rate limit";
+  return status >= 500 ? "provider" : "request";
+}
+
+function createApp({ apiKey = process.env.MISTRAL_API_KEY?.trim(), send = fetch } = {}) {
   const retrieve = buildSearch(JSON.parse(fs.readFileSync(path.join(__dirname, "stockfish_docs.json"), "utf8")));
   const app = express();
   app.disable("x-powered-by");
@@ -55,7 +66,11 @@ function createApp({ apiKey = process.env.MISTRAL_API_KEY, send = fetch } = {}) 
           max_tokens: 256,
         }),
       });
-      if (!response.ok) throw new Error("Upstream request failed");
+      if (!response.ok) {
+        const details = await response.json().catch(() => null);
+        console.error("Chat provider failed:", response.status, providerFailure(response.status, details));
+        return res.status(502).json({ error: "Chat provider unavailable" });
+      }
       const content = (await response.json()).choices?.[0]?.message?.content;
       if (typeof content !== "string" || !content.trim()) throw new Error("Empty reply");
       res.set("Cache-Control", "no-store").json({
